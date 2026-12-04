@@ -6,6 +6,11 @@ use crate::client::IaClient;
 use crate::commands::{refuse_existing_output, write_binary_output};
 use crate::error::CliError;
 
+/// Starts a run of the stored report `report_id`.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`IaClient::request`]).
 pub async fn run(
     client: &IaClient,
     report_id: &str,
@@ -29,6 +34,11 @@ pub async fn run(
     Ok(response.body.unwrap_or(Value::Null))
 }
 
+/// Checks the status of a report run.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`IaClient::request`]).
 pub async fn status(
     client: &IaClient,
     report_id: &str,
@@ -51,6 +61,12 @@ pub async fn status(
     Ok(response.body.unwrap_or(Value::Null))
 }
 
+/// Downloads a finished report run to `output_path`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `output_path` already exists or cannot be written, and
+/// otherwise any error from the request (see [`IaClient::request_binary`]).
 pub async fn download(
     client: &IaClient,
     report_id: &str,
@@ -71,9 +87,14 @@ pub async fn download(
         )
         .await?;
 
-    write_binary_output(output_path, response)
+    write_binary_output(output_path, &response)
 }
 
+/// Cancels a report run.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`IaClient::request`]).
 pub async fn cancel(
     client: &IaClient,
     report_id: &str,

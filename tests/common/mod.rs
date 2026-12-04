@@ -23,7 +23,7 @@ impl TokenProvider for StaticToken {
 pub fn client_for(server: &MockServer) -> IaClient {
     IaClient::new(
         reqwest::Client::new(),
-        server.uri(),
+        &server.uri(),
         Arc::new(StaticToken),
         None,
     )

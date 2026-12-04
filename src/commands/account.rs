@@ -1,12 +1,11 @@
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::account as domain;
-use crate::auth::authcode;
+use crate::auth::{authcode, now_epoch};
 use crate::config::{AccountEntry, AuthFlow, Config};
 use crate::context::AccountContext;
 use crate::error::CliError;
@@ -62,6 +61,14 @@ impl CredentialSource {
     }
 }
 
+/// Registers `args.alias`, replacing any existing entry: writes the config entry, then stores the
+/// credentials. The auth-code flow runs the interactive browser login first.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the client-credentials flow is missing a user id, or the config
+/// cannot be loaded or written. Returns [`CliError::Auth`] if the secret store fails, and any
+/// error from [`authcode::run_login_flow`] for the auth-code flow.
 pub async fn add(
     config_path: &Path,
     store: &dyn SecretStore,
@@ -69,15 +76,15 @@ pub async fn add(
     args: AddArgs,
 ) -> Result<Value, CliError> {
     match args.flow {
-        AuthFlow::ClientCredentials => add_client_credentials(config_path, store, args),
-        AuthFlow::AuthCode => add_auth_code(config_path, store, http, args).await,
+        AuthFlow::ClientCredentials => add_client_credentials(config_path, store, &args),
+        AuthFlow::AuthCode => add_auth_code(config_path, store, http, &args).await,
     }
 }
 
 fn add_client_credentials(
     config_path: &Path,
     store: &dyn SecretStore,
-    args: AddArgs,
+    args: &AddArgs,
 ) -> Result<Value, CliError> {
     let user_id = args.user_id.as_deref().ok_or_else(|| {
         CliError::Usage("--user-id is required for the client-credentials flow".into())
@@ -88,7 +95,7 @@ fn add_client_credentials(
     // the config still points at an alias with no stored credentials, which is a self-describing
     // and re-runnable state ("no credentials stored for '<alias>'; run account add"). The
     // reverse order can leave secrets under an alias the config never learns about.
-    let is_default = write_account_entry(config_path, &args)?;
+    let is_default = write_account_entry(config_path, args)?;
     let secrets = match &args.credentials {
         CredentialSource::Inline {
             client_id,
@@ -105,7 +112,7 @@ fn add_client_credentials(
     };
     replace_account_secrets(store, &args.alias, &secrets)?;
 
-    Ok(add_result(&args, "client-credentials", is_default))
+    Ok(add_result(args, "client-credentials", is_default))
 }
 
 /// `account add` overwrites, so the previous entry (and its cached token) is deleted before
@@ -144,9 +151,9 @@ async fn add_auth_code(
     config_path: &Path,
     store: &dyn SecretStore,
     http: &reqwest::Client,
-    args: AddArgs,
+    args: &AddArgs,
 ) -> Result<Value, CliError> {
-    let is_default = write_account_entry(config_path, &args)?;
+    let is_default = write_account_entry(config_path, args)?;
     let token = authcode::run_login_flow(
         http,
         args.credentials.client_id(),
@@ -174,19 +181,30 @@ async fn add_auth_code(
     };
     replace_account_secrets(store, &args.alias, &secrets)?;
 
-    Ok(add_result(&args, "auth-code", is_default))
+    Ok(add_result(args, "auth-code", is_default))
 }
 
+/// Lists the registered accounts, marking the default. Never includes secrets.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded, and [`CliError::Auth`] if an
+/// account's auth flow cannot be serialized.
 pub fn list(config_path: &Path) -> Result<Value, CliError> {
     let config = Config::load(config_path)?;
-    let accounts: Vec<Value> = config
+    let accounts = config
         .accounts
         .iter()
         .map(|(alias, entry)| {
+            let flow = serde_json::to_value(entry.flow).map_err(|serialize_error| {
+                CliError::Auth(format!(
+                    "cannot serialize auth flow for '{alias}': {serialize_error}"
+                ))
+            })?;
             let mut account = json!({
                 "alias": alias,
                 "companyId": entry.company_id,
-                "flow": serde_json::to_value(entry.flow).expect("flow is serializable"),
+                "flow": flow,
                 "default": config.default_account.as_deref() == Some(alias.as_str()),
             });
             if let Some(user_id) = &entry.user_id {
@@ -198,12 +216,17 @@ pub fn list(config_path: &Path) -> Result<Value, CliError> {
             if let Some(app) = &entry.app {
                 account["app"] = json!(app);
             }
-            account
+            Ok(account)
         })
-        .collect();
+        .collect::<Result<Vec<Value>, CliError>>()?;
     Ok(json!({"count": accounts.len(), "accounts": accounts}))
 }
 
+/// Makes `alias` the default account.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or saved or `alias` is unknown.
 pub fn set_default(config_path: &Path, alias: &str) -> Result<Value, CliError> {
     let mut config = Config::load(config_path)?;
     if !config.accounts.contains_key(alias) {
@@ -216,6 +239,12 @@ pub fn set_default(config_path: &Path, alias: &str) -> Result<Value, CliError> {
     Ok(json!({"defaultAccount": alias}))
 }
 
+/// Removes `alias` from the config and deletes its stored secrets.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or saved or `alias` is unknown, and
+/// [`CliError::Auth`] if the secret store fails.
 pub fn remove(config_path: &Path, store: &dyn SecretStore, alias: &str) -> Result<Value, CliError> {
     let mut config = Config::load(config_path)?;
     if config.accounts.remove(alias).is_none() {
@@ -236,6 +265,11 @@ pub fn remove(config_path: &Path, store: &dyn SecretStore, alias: &str) -> Resul
     Ok(json!({"removed": alias}))
 }
 
+/// Verifies the account's credentials with a cheap metadata request.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`crate::client::IaClient::request`]).
 pub async fn test(context: &AccountContext) -> Result<Value, CliError> {
     context
         .client
@@ -257,6 +291,12 @@ pub async fn test(context: &AccountContext) -> Result<Value, CliError> {
 /// stored refresh token (and pre-seeds the access-token cache from the login response so the
 /// immediately-following `test` call doesn't need a second network round trip), then runs the
 /// normal test call. Client-credentials accounts have no browser flow to re-run.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded, the alias is unknown, or the
+/// account is not an auth-code account. Returns [`CliError::Auth`] if no credentials are stored
+/// or the secret store fails, and any error from [`authcode::run_login_flow`] or [`test`].
 pub async fn test_with_reauth(
     config_path: &Path,
     store: &dyn SecretStore,
@@ -305,15 +345,11 @@ pub async fn test_with_reauth(
             refresh_token: token.refresh_token.clone(),
         },
     )?;
-    let now_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
     store.set_token(
         &context.alias,
         &CachedToken {
             access_token: token.access_token.clone(),
-            expires_at_epoch: now_epoch + token.expires_in,
+            expires_at_epoch: now_epoch() + token.expires_in,
         },
     )?;
 
@@ -326,6 +362,14 @@ pub async fn test_with_reauth(
 /// access token is cleared locally — the stored refresh token/config entry are left in place so
 /// the account is still visible and its next use fails fast with a clear "run account add"
 /// error instead of silently vanishing from `account list`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded, `alias` is unknown, or the
+/// confirmation is refused or unavailable. Returns [`CliError::Auth`] if an access token cannot
+/// be obtained, the revoke response is not JSON, or the secret store fails. Returns
+/// [`CliError::Network`] if the revoke request cannot be sent or read, and [`CliError::Api`] if
+/// the server rejects it.
 pub async fn revoke(
     config_path: &Path,
     store: Arc<dyn SecretStore>,
@@ -417,3 +461,6 @@ fn write_account_entry(config_path: &Path, args: &AddArgs) -> Result<bool, CliEr
     config.save(config_path)?;
     Ok(is_default)
 }
+
+#[cfg(test)]
+mod command_tests;

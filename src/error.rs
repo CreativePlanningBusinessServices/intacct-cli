@@ -18,6 +18,7 @@ pub enum CliError {
 }
 
 impl CliError {
+    #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
             CliError::Api { .. } => 1,
@@ -27,6 +28,7 @@ impl CliError {
         }
     }
 
+    #[must_use]
     pub fn to_json(&self) -> Value {
         match self {
             CliError::Api {

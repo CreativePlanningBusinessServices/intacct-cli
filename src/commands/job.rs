@@ -3,6 +3,12 @@ use serde_json::{Value, json};
 use crate::client::IaClient;
 use crate::error::CliError;
 
+/// Submits a bulk job that applies `operation` to every object in `data`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `data` is not a JSON array or the multipart form cannot be
+/// built, and otherwise any error from the request (see [`IaClient::request_multipart`]).
 pub async fn submit(
     client: &IaClient,
     object_name: &str,
@@ -26,23 +32,21 @@ pub async fn submit(
         request_body_json["callbackURL"] = json!(url);
     }
 
-    let request_body = serde_json::to_string(&request_body_json).expect("serializable");
-    let data_bytes = serde_json::to_vec(&data).expect("serializable");
-    let build_form = move || {
-        reqwest::multipart::Form::new()
+    // `Value`'s `Display` impl is infallible compact JSON.
+    let request_body = request_body_json.to_string();
+    let data_bytes = data.to_string().into_bytes();
+    let build_form = move || -> Result<reqwest::multipart::Form, CliError> {
+        Ok(reqwest::multipart::Form::new()
             .part(
                 "ia::requestBody",
-                reqwest::multipart::Part::text(request_body.clone())
-                    .mime_str("application/json")
-                    .expect("static mime"),
+                json_part(reqwest::multipart::Part::text(request_body.clone()))?,
             )
             .part(
                 "file",
-                reqwest::multipart::Part::bytes(data_bytes.clone())
-                    .file_name("job.json")
-                    .mime_str("application/json")
-                    .expect("static mime"),
-            )
+                json_part(
+                    reqwest::multipart::Part::bytes(data_bytes.clone()).file_name("job.json"),
+                )?,
+            ))
     };
 
     let response = client
@@ -51,6 +55,11 @@ pub async fn submit(
     Ok(response.body.unwrap_or(Value::Null))
 }
 
+/// Fetches a bulk job's status, or its result file contents when `download` is set.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`IaClient::request`]).
 pub async fn status(client: &IaClient, job_id: &str, download: bool) -> Result<Value, CliError> {
     let response = client
         .request(
@@ -65,4 +74,10 @@ pub async fn status(client: &IaClient, job_id: &str, download: bool) -> Result<V
         )
         .await?;
     Ok(response.body.unwrap_or(Value::Null))
+}
+
+fn json_part(part: reqwest::multipart::Part) -> Result<reqwest::multipart::Part, CliError> {
+    part.mime_str("application/json").map_err(|mime_error| {
+        CliError::Usage(format!("cannot build the bulk job form: {mime_error}"))
+    })
 }

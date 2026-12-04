@@ -24,9 +24,13 @@ use crate::error::CliError;
 /// Shared by `export` and `report download`: both endpoints return a binary file body and
 /// write it to `output_path`, refusing to clobber an existing file, with the same
 /// `{"written", "bytes", "contentType"}` result shape.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `output_path` cannot be written.
 pub fn write_binary_output(
     output_path: &Path,
-    response: BinaryResponse,
+    response: &BinaryResponse,
 ) -> Result<Value, CliError> {
     std::fs::write(output_path, &response.bytes).map_err(|write_error| {
         CliError::Usage(format!(
@@ -41,6 +45,11 @@ pub fn write_binary_output(
     }))
 }
 
+/// Guards a download against overwriting a file the user already has.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `output_path` already exists.
 pub fn refuse_existing_output(output_path: &Path) -> Result<(), CliError> {
     if output_path.exists() {
         return Err(CliError::Usage(format!(
@@ -51,6 +60,12 @@ pub fn refuse_existing_output(output_path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Reads a `--data` argument as JSON: `-` reads stdin, `@path` reads a file, and anything else is
+/// parsed as inline JSON.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if stdin or the file cannot be read, or the text is not valid JSON.
 pub fn read_data_arg(raw: &str) -> Result<Value, CliError> {
     let text = if raw == "-" {
         let mut buffer = String::new();
@@ -69,6 +84,10 @@ pub fn read_data_arg(raw: &str) -> Result<Value, CliError> {
 }
 
 /// Parses repeated `--param`/`--query key=value` flags; used by the raw command.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] naming `flag_name` if any pair has no `=`.
 pub fn parse_key_value_pairs(
     pairs: &[String],
     flag_name: &str,
@@ -87,6 +106,10 @@ pub fn parse_key_value_pairs(
 }
 
 /// Parses repeated `--header 'Name: value'` flags for the raw command.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if any pair has no `:`.
 pub fn parse_header_pairs(pairs: &[String]) -> Result<Vec<(String, String)>, CliError> {
     pairs
         .iter()

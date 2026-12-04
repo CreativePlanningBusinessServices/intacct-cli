@@ -7,6 +7,15 @@ use serde_json::Value;
 use crate::client::IaClient;
 use crate::error::CliError;
 
+/// Returns the model metadata for `name` (the full schema when `full_schema` is set), served
+/// from the cache in `cache_dir` when it is younger than `cache_ttl` and `refresh` is false.
+///
+/// Cache reads and writes are best-effort: a missing, stale or unreadable cache falls through to
+/// the request, and a failed cache write is ignored.
+///
+/// # Errors
+///
+/// Returns any error from the metadata request (see [`IaClient::request`]).
 pub async fn describe_resource(
     client: &IaClient,
     name: &str,
@@ -33,16 +42,20 @@ pub async fn describe_resource(
         )
         .await?;
     let metadata = response.body.unwrap_or(Value::Null);
-    let _ = std::fs::create_dir_all(cache_dir);
-    let _ = std::fs::write(
-        &cache_file,
-        serde_json::to_vec(&metadata).expect("metadata is serializable"),
-    );
+    if let Ok(serialized_metadata) = serde_json::to_vec(&metadata) {
+        let _ = std::fs::create_dir_all(cache_dir);
+        let _ = std::fs::write(&cache_file, serialized_metadata);
+    }
     Ok(metadata)
 }
 
 /// The model service's `type` param only matches exact types (rootObject, ownedObject,
 /// coreService, ...), so the object/service families are filtered here instead.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `name_filter` is not a valid regex, and otherwise any error
+/// from the catalog request (see [`IaClient::request`]).
 pub async fn list_resources(
     client: &IaClient,
     resource_type: &str,

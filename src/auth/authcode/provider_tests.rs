@@ -1,10 +1,9 @@
-mod common;
-
 use std::sync::Arc;
 
-use intacct_cli::auth::TokenProvider;
-use intacct_cli::auth::authcode::AuthCodeProvider;
-use intacct_cli::secrets::{AccountSecrets, MemoryStore, SecretStore};
+use crate::auth::TokenProvider;
+use crate::auth::authcode::AuthCodeProvider;
+use crate::error::CliError;
+use crate::secrets::{AccountSecrets, MemoryStore, SecretStore};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -69,7 +68,7 @@ async fn missing_refresh_token_is_auth_error_mentioning_account_add() {
 
     let error = provider.access_token().await.unwrap_err();
     match error {
-        intacct_cli::error::CliError::Auth(message) => {
+        CliError::Auth(message) => {
             assert!(message.contains("account add"), "got: {message}");
         }
         other => panic!("wrong error kind: {other:?}"),
@@ -91,7 +90,7 @@ async fn refresh_4xx_is_auth_error() {
 
     let error = provider.access_token().await.unwrap_err();
     match error {
-        intacct_cli::error::CliError::Auth(message) => {
+        CliError::Auth(message) => {
             assert!(message.contains("refresh failed"), "got: {message}");
             assert!(message.contains("400"), "got: {message}");
             assert!(message.contains("bad refresh token"), "got: {message}");

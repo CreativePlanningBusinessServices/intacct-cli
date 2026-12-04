@@ -1,10 +1,9 @@
-mod common;
-
 use std::sync::Arc;
 
-use intacct_cli::auth::TokenProvider;
-use intacct_cli::auth::client_credentials::{ClientCredentialsConfig, ClientCredentialsProvider};
-use intacct_cli::secrets::{CachedToken, MemoryStore, SecretStore};
+use crate::auth::client_credentials::{ClientCredentialsConfig, ClientCredentialsProvider};
+use crate::auth::{TokenProvider, now_epoch};
+use crate::error::CliError;
+use crate::secrets::{CachedToken, MemoryStore, SecretStore};
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -52,16 +51,12 @@ async fn fetches_and_caches_a_fresh_token() {
 async fn returns_cached_token_without_hitting_the_network() {
     let server = MockServer::start().await; // no mocks mounted: any request would 404
     let store = Arc::new(MemoryStore::default());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
     store
         .set_token(
             "prod",
             &CachedToken {
                 access_token: "CACHED".into(),
-                expires_at_epoch: now + 3600,
+                expires_at_epoch: now_epoch() + 3600,
             },
         )
         .unwrap();
@@ -81,6 +76,6 @@ async fn token_endpoint_failure_is_an_auth_error() {
     let provider = provider_for(&server, Arc::new(MemoryStore::default()));
     assert!(matches!(
         provider.access_token().await,
-        Err(intacct_cli::error::CliError::Auth(_))
+        Err(CliError::Auth(_))
     ));
 }

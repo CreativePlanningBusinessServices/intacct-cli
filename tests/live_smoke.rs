@@ -3,15 +3,17 @@
 use intacct_cli::commands::{describe, object, query};
 use intacct_cli::context::context_for;
 
-fn live_alias() -> String {
+const LIVE_ALIAS_HINT: &str = "set INTACCT_LIVE_ALIAS to a configured account alias";
+
+fn live_alias() -> Result<String, std::env::VarError> {
     std::env::var("INTACCT_LIVE_ALIAS")
-        .expect("set INTACCT_LIVE_ALIAS to a configured account alias")
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore = "hits a real Intacct company; run with INTACCT_LIVE_ALIAS=<alias> cargo test --test live_smoke -- --ignored"]
 async fn model_service_lists_objects() {
-    let context = context_for(Some(&live_alias()), None).unwrap();
+    let alias = live_alias().expect(LIVE_ALIAS_HINT);
+    let context = context_for(Some(&alias), None).unwrap();
     let result =
         describe::list_resources(&context.client, "object", Some("^accounts-payable/".into()))
             .await
@@ -28,9 +30,10 @@ async fn model_service_lists_objects() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore = "hits a real Intacct company; run with INTACCT_LIVE_ALIAS=<alias> cargo test --test live_smoke -- --ignored"]
 async fn query_reads_vendors() {
-    let context = context_for(Some(&live_alias()), None).unwrap();
+    let alias = live_alias().expect(LIVE_ALIAS_HINT);
+    let context = context_for(Some(&alias), None).unwrap();
     let body = serde_json::json!({
         "object": "accounts-payable/vendor",
         "fields": ["key", "id", "name"],
@@ -41,9 +44,10 @@ async fn query_reads_vendors() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore = "hits a real Intacct company; run with INTACCT_LIVE_ALIAS=<alias> cargo test --test live_smoke -- --ignored"]
 async fn object_list_pages() {
-    let context = context_for(Some(&live_alias()), None).unwrap();
+    let alias = live_alias().expect(LIVE_ALIAS_HINT);
+    let context = context_for(Some(&alias), None).unwrap();
     let result = object::list(
         &context.client,
         "general-ledger/account",

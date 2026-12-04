@@ -19,6 +19,11 @@ pub struct QueryArgs {
 
 /// Assembles the documented `POST /services/core/query` body from structured flags. Pure and
 /// unit-tested; `run` is the only caller that talks to the network.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `fields` is missing, or a filter or order-by entry is not valid
+/// JSON.
 pub fn build_query_body(args: &QueryArgs) -> Result<Value, CliError> {
     let fields = args.fields.as_deref().ok_or_else(|| {
         CliError::Usage(
@@ -90,6 +95,13 @@ fn build_filter_parameters(args: &QueryArgs) -> Map<String, Value> {
 /// Intacct's documented maximum page count for a single query traversal.
 const MAX_PAGES: u32 = 1000;
 
+/// Runs the query in `body`, or with `fetch_all` follows `next` and merges every page into one
+/// `{items, count, totalCount, hasMore}` envelope.
+///
+/// # Errors
+///
+/// Returns any error from a page request (see [`IaClient::request`]), and [`CliError::Api`] if a
+/// page's `ia::meta.next` is not a row number.
 pub async fn run(client: &IaClient, mut body: Value, fetch_all: bool) -> Result<Value, CliError> {
     let mut merged_items: Vec<Value> = Vec::new();
     let mut pages_fetched: u32 = 0;

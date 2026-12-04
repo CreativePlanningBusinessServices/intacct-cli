@@ -1,31 +1,38 @@
 pub const DEFAULT_API_BASE: &str = "https://api.intacct.com/ia/api/v1";
 
 /// Single global host — tenant selection travels in the OAuth username, not the URL.
-/// INTACCT_API_BASE exists so live-smoke tests and local mocks can redirect the whole CLI.
+/// `INTACCT_API_BASE` exists so live-smoke tests and local mocks can redirect the whole CLI.
+#[must_use]
 pub fn api_base() -> String {
-    std::env::var("INTACCT_API_BASE")
-        .map(|base| base.trim_end_matches('/').to_string())
-        .unwrap_or_else(|_| default_api_base())
+    std::env::var("INTACCT_API_BASE").map_or_else(
+        |_| default_api_base(),
+        |base| base.trim_end_matches('/').to_string(),
+    )
 }
 
+#[must_use]
 pub fn default_api_base() -> String {
     DEFAULT_API_BASE.to_string()
 }
 
+#[must_use]
 pub fn token_url() -> String {
     format!("{}/oauth2/token", api_base())
 }
 
+#[must_use]
 pub fn authorize_url() -> String {
     format!("{}/oauth2/authorize", api_base())
 }
 
+#[must_use]
 pub fn revoke_url() -> String {
     format!("{}/oauth2/revoke", api_base())
 }
 
 /// Intacct embeds the tenant in the client-credentials username:
 /// `userId@companyId` at top level, `userId@companyId|entityId` entity-scoped.
+#[must_use]
 pub fn username_for(user_id: &str, company_id: &str, entity_id: Option<&str>) -> String {
     match entity_id {
         Some(entity) => format!("{user_id}@{company_id}|{entity}"),

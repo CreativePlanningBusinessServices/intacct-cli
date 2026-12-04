@@ -15,11 +15,21 @@ pub struct AccountContext {
     pub client: IaClient,
 }
 
+/// Builds the [`AccountContext`] for the selected account from the on-disk config and the OS
+/// keychain. The account is chosen as in [`Config::resolve_alias`]: `alias_flag`, then the
+/// `INTACCT_ACCOUNT` environment variable, then the configured default. `entity_flag` overrides
+/// the account's configured entity.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be located or loaded, or no valid account is
+/// selected. Returns [`CliError::Auth`] if the account has no stored credentials, they do not
+/// match its configured flow, or the keychain fails.
 pub fn context_for(
     alias_flag: Option<&str>,
     entity_flag: Option<&str>,
 ) -> Result<AccountContext, CliError> {
-    let config = Config::load(&crate::config::default_config_path())?;
+    let config = Config::load(&crate::config::default_config_path()?)?;
     let env_alias = std::env::var("INTACCT_ACCOUNT").ok();
     let alias = config.resolve_alias(alias_flag, env_alias.as_deref())?;
     let entry = &config.accounts[&alias];
@@ -30,7 +40,7 @@ pub fn context_for(
         .or_else(|| entry.entity_id.clone());
     let client = IaClient::new(
         reqwest::Client::new(),
-        account::api_base(),
+        &account::api_base(),
         provider,
         entity,
     );

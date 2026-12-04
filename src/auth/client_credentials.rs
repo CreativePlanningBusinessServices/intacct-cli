@@ -1,11 +1,10 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
-use crate::auth::{TokenProvider, TokenResponse};
+use crate::auth::{TokenProvider, TokenResponse, now_epoch};
 use crate::error::CliError;
 use crate::secrets::{CachedToken, SecretStore};
 
@@ -24,6 +23,7 @@ pub struct ClientCredentialsProvider {
 }
 
 impl ClientCredentialsProvider {
+    #[must_use]
     pub fn new(
         http: reqwest::Client,
         alias: String,
@@ -39,10 +39,7 @@ impl ClientCredentialsProvider {
     }
 
     async fn fetch_fresh_token(&self) -> Result<String, CliError> {
-        let now_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now_epoch = now_epoch();
         let response = self
             .http
             .post(&self.config.token_url)
@@ -85,12 +82,8 @@ impl TokenProvider for ClientCredentialsProvider {
         &'life self,
     ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'life>> {
         Box::pin(async move {
-            let now_epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
             if let Some(cached) = self.store.get_token(&self.alias)?
-                && cached.is_valid_at(now_epoch)
+                && cached.is_valid_at(now_epoch())
             {
                 return Ok(cached.access_token);
             }
@@ -102,3 +95,6 @@ impl TokenProvider for ClientCredentialsProvider {
         let _ = self.store.delete_token(&self.alias);
     }
 }
+
+#[cfg(test)]
+mod provider_tests;

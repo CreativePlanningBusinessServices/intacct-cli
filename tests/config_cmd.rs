@@ -1,25 +1,22 @@
-mod common;
+use std::path::Path;
 
-use intacct_cli::commands::account::{self, AddArgs};
 use intacct_cli::commands::config_cmd;
-use intacct_cli::config::AuthFlow;
+use intacct_cli::config::{AccountEntry, AuthFlow, Config};
 use intacct_cli::error::CliError;
-use intacct_cli::secrets::MemoryStore;
 
-fn add_args(alias: &str) -> AddArgs {
-    AddArgs {
-        alias: alias.into(),
-        company_id: "creativeplanning".into(),
-        flow: AuthFlow::ClientCredentials,
-        credentials: account::CredentialSource::Inline {
-            client_id: "cid.app.sage.com".into(),
-            client_secret: "shhh".into(),
+fn save_config_with_account(config_path: &Path, alias: &str) -> Result<(), CliError> {
+    let mut config = Config::default();
+    config.accounts.insert(
+        alias.into(),
+        AccountEntry {
+            company_id: "creativeplanning".into(),
+            user_id: Some("svc_api".into()),
+            entity_id: None,
+            app: None,
+            flow: AuthFlow::ClientCredentials,
         },
-        user_id: Some("svc_api".into()),
-        entity_id: None,
-        port: 8899,
-        paste: false,
-    }
+    );
+    config.save(config_path)
 }
 
 #[test]
@@ -34,17 +31,11 @@ fn set_default_account_validates_alias_exists() {
     assert!(err_msg.contains("unknown"));
 }
 
-#[tokio::test]
-async fn set_default_account_with_known_alias_persists_and_get_returns_it() {
+#[test]
+fn set_default_account_with_known_alias_persists_and_get_returns_it() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.toml");
-    let store = MemoryStore::default();
-    let http = reqwest::Client::new();
-
-    // Add an account first
-    account::add(&config_path, &store, &http, add_args("prod"))
-        .await
-        .unwrap();
+    save_config_with_account(&config_path, "prod").unwrap();
 
     // Now set default_account to the known alias
     let result = config_cmd::set(&config_path, "default_account", "prod").unwrap();
