@@ -16,7 +16,7 @@ const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(30);
 // Repeated TLS probe connections (e.g. from port scanners or browser cert-warning retries)
 // each reset the per-connection timeout, so the accept loop also needs an overall deadline
 // on the whole login attempt.
-const LOGIN_FLOW_TIMEOUT: Duration = Duration::from_secs(300);
+const LOGIN_FLOW_TIMEOUT: Duration = Duration::from_mins(5);
 
 pub(crate) async fn listen_for_redirect<CallbackValue>(
     port: u16,
@@ -72,8 +72,7 @@ pub(crate) fn read_pasted_redirect<CallbackValue>(
     let pasted_line = pasted_line.trim();
     let query = pasted_line
         .split_once('?')
-        .map(|(_, query)| query)
-        .unwrap_or(pasted_line);
+        .map_or(pasted_line, |(_, query)| query);
     parse_query(query)
 }
 
@@ -93,13 +92,12 @@ async fn accept_callback<CallbackValue>(
             continue;
         };
 
-        let request_head =
-            match tokio::time::timeout(CONNECTION_READ_TIMEOUT, read_request_head(&mut tls_stream))
-                .await
-            {
-                Ok(Ok(head)) => head,
-                Ok(Err(_)) | Err(_) => continue,
-            };
+        // Timed out or failed to read: ignore this connection and keep listening.
+        let Ok(Ok(request_head)) =
+            tokio::time::timeout(CONNECTION_READ_TIMEOUT, read_request_head(&mut tls_stream)).await
+        else {
+            continue;
+        };
         let Some(request_path) = request_line_path(&request_head) else {
             continue;
         };
@@ -109,10 +107,7 @@ async fn accept_callback<CallbackValue>(
             continue;
         }
 
-        let query = request_path
-            .split_once('?')
-            .map(|(_, query)| query)
-            .unwrap_or("");
+        let query = request_path.split_once('?').map_or("", |(_, query)| query);
         let callback_result = parse_query(query);
 
         let _ = tls_stream

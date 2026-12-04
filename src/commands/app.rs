@@ -6,6 +6,13 @@ use crate::config::{AppEntry, Config};
 use crate::error::CliError;
 use crate::secrets::{AppSecrets, SecretStore};
 
+/// Registers client app `name`, replacing any existing entry. The first app added becomes the
+/// default.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or saved, and [`CliError::Auth`] if
+/// the secret store fails.
 pub fn add(
     config_path: &Path,
     store: &dyn SecretStore,
@@ -42,6 +49,11 @@ pub fn add(
     }))
 }
 
+/// Lists the registered apps with how many accounts reference each. Never includes secrets.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded.
 pub fn list(config_path: &Path) -> Result<Value, CliError> {
     let config = Config::load(config_path)?;
     let apps: Vec<Value> = config
@@ -65,6 +77,11 @@ pub fn list(config_path: &Path) -> Result<Value, CliError> {
 
 /// Rotation entry point: re-stores the secret (and optionally a new client id) under the
 /// same name, which every referencing account picks up on its next token request.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or saved or `name` is unknown, and
+/// [`CliError::Auth`] if the secret store fails.
 pub fn update(
     config_path: &Path,
     store: &dyn SecretStore,
@@ -93,6 +110,11 @@ pub fn update(
     Ok(json!({"app": name, "clientId": effective_client_id, "updated": true}))
 }
 
+/// Makes `name` the default app.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or saved or `name` is unknown.
 pub fn set_default(config_path: &Path, name: &str) -> Result<Value, CliError> {
     let mut config = Config::load(config_path)?;
     if !config.apps.contains_key(name) {
@@ -105,6 +127,12 @@ pub fn set_default(config_path: &Path, name: &str) -> Result<Value, CliError> {
     Ok(json!({"defaultApp": name}))
 }
 
+/// Removes app `name` and its stored secret.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or saved, `name` is unknown, or
+/// accounts still reference the app. Returns [`CliError::Auth`] if the secret store fails.
 pub fn remove(config_path: &Path, store: &dyn SecretStore, name: &str) -> Result<Value, CliError> {
     let mut config = Config::load(config_path)?;
     if !config.apps.contains_key(name) {

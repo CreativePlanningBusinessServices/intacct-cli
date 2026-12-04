@@ -1,7 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use rand::Rng;
@@ -9,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account;
 use crate::auth::loopback;
-use crate::auth::{TokenProvider, TokenResponse};
+use crate::auth::{TokenProvider, TokenResponse, now_epoch};
 use crate::error::CliError;
 use crate::secrets::{AccountSecrets, CachedToken, SecretStore};
 
@@ -27,6 +26,7 @@ impl Default for LoginOptions {
     }
 }
 
+#[must_use]
 pub fn pkce_pair() -> (String, String) {
     let verifier = random_alphanumeric(64);
     let challenge = challenge_for_verifier(&verifier);
@@ -55,14 +55,25 @@ fn challenge_for_verifier(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
+/// Builds the browser authorize URL: `base_authorize_url` plus the OAuth and PKCE query
+/// parameters.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `base_authorize_url` is not a valid URL, which happens when
+/// `INTACCT_API_BASE` is set to something malformed.
 pub fn build_authorize_url(
     base_authorize_url: &str,
     client_id: &str,
     redirect_uri: &str,
     state: &str,
     challenge: &str,
-) -> String {
-    let mut url = url::Url::parse(base_authorize_url).expect("valid authorize base url");
+) -> Result<String, CliError> {
+    let mut url = url::Url::parse(base_authorize_url).map_err(|parse_error| {
+        CliError::Usage(format!(
+            "invalid authorize URL '{base_authorize_url}': {parse_error}"
+        ))
+    })?;
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", client_id)
@@ -71,7 +82,7 @@ pub fn build_authorize_url(
         .append_pair("state", state)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256");
-    url.to_string()
+    Ok(url.to_string())
 }
 
 fn parse_callback_query(query: &str, expected_state: &str) -> Result<String, CliError> {
@@ -146,7 +157,7 @@ async fn exchange_code(
 
 /// Public DNS name that resolves to 127.0.0.1 (the `localtest.me` service). A plain loopback
 /// host is unusable with Sage: their console rejects `localhost` and any host:port form in
-/// registered redirect URIs, and their WAF 403-blocks authorize requests whose redirect_uri
+/// registered redirect URIs, and their WAF 403-blocks authorize requests whose `redirect_uri`
 /// contains `127.0.0.1` — a dotted DNS name is the only form that both registers and runs.
 pub(crate) const LOGIN_REDIRECT_HOST: &str = "redirect.localtest.me";
 
@@ -164,6 +175,13 @@ fn login_redirect_uri(port: u16) -> String {
 /// redirect URL (`paste`) or runs a one-shot HTTPS loopback listener to catch the redirect
 /// itself. Intacct rejects plain `http://` redirect URIs, so the listener terminates TLS with
 /// a throwaway self-signed cert for the loopback address.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the authorize URL cannot be built. Returns [`CliError::Auth`]
+/// if the login is denied, times out, comes back with a mismatched state or no code, the token
+/// endpoint rejects the code, or no refresh token is returned. Returns [`CliError::Network`] if
+/// the loopback port cannot be bound or the token request cannot be sent or read.
 pub async fn run_login_flow(
     http: &reqwest::Client,
     client_id: &str,
@@ -179,7 +197,7 @@ pub async fn run_login_flow(
         &redirect_uri,
         &state,
         &challenge,
-    );
+    )?;
 
     eprintln!("Open this URL to log in (or it will open automatically):\n{url}");
     let _ = webbrowser::open(&url);
@@ -219,6 +237,7 @@ pub struct AuthCodeProvider {
 }
 
 impl AuthCodeProvider {
+    #[must_use]
     pub fn new(
         http: reqwest::Client,
         alias: String,
@@ -279,15 +298,11 @@ impl AuthCodeProvider {
             },
         )?;
 
-        let now_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
         self.store.set_token(
             &self.alias,
             &CachedToken {
                 access_token: token.access_token.clone(),
-                expires_at_epoch: now_epoch + token.expires_in,
+                expires_at_epoch: now_epoch() + token.expires_in,
             },
         )?;
         Ok(token.access_token)
@@ -299,12 +314,8 @@ impl TokenProvider for AuthCodeProvider {
         &'life self,
     ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'life>> {
         Box::pin(async move {
-            let now_epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
             if let Some(cached) = self.store.get_token(&self.alias)?
-                && cached.is_valid_at(now_epoch)
+                && cached.is_valid_at(now_epoch())
             {
                 return Ok(cached.access_token);
             }
@@ -318,8 +329,17 @@ impl TokenProvider for AuthCodeProvider {
 }
 
 #[cfg(test)]
+mod provider_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authorize_url_rejects_a_malformed_base() {
+        let result = build_authorize_url("not a url", "cid", "https://x/callback", "s", "c");
+        assert!(matches!(result, Err(CliError::Usage(_))));
+    }
 
     #[test]
     fn pkce_challenge_matches_reference_vector() {
@@ -360,7 +380,8 @@ mod tests {
             "https://redirect.localtest.me:8899/callback",
             "deadbeefdeadbeefdeadbeefdeadbeef",
             "CHALLENGE",
-        );
+        )
+        .unwrap();
         let parsed = url::Url::parse(&url_string).expect("valid url");
         let params: std::collections::HashMap<String, String> =
             parsed.query_pairs().into_owned().collect();

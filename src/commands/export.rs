@@ -6,6 +6,12 @@ use crate::client::IaClient;
 use crate::commands::{refuse_existing_output, write_binary_output};
 use crate::error::CliError;
 
+/// Exports the results of `query_body` as a `file_type` file written to `output_path`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `output_path` already exists or cannot be written, and
+/// otherwise any error from the request (see [`IaClient::request_binary`]).
 pub async fn run(
     client: &IaClient,
     file_type: &str,
@@ -27,5 +33,5 @@ pub async fn run(
         )
         .await?;
 
-    write_binary_output(output_path, response)
+    write_binary_output(output_path, &response)
 }

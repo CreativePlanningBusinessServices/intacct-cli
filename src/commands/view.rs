@@ -3,6 +3,11 @@ use serde_json::{Value, json};
 use crate::client::IaClient;
 use crate::error::CliError;
 
+/// Runs the view `view_key` and returns one page of its results.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`IaClient::request`]).
 pub async fn run(
     client: &IaClient,
     view_key: &str,
@@ -33,6 +38,11 @@ pub async fn run(
     Ok(response.body.unwrap_or(Value::Null))
 }
 
+/// Lists the system views defined for `object_name`.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`IaClient::request`]).
 pub async fn list_system_views(client: &IaClient, object_name: &str) -> Result<Value, CliError> {
     let response = client
         .request(

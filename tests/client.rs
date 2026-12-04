@@ -50,7 +50,7 @@ async fn entity_header_is_sent_when_configured() {
         .await;
     let client = IaClient::new(
         reqwest::Client::new(),
-        server.uri(),
+        &server.uri(),
         Arc::new(common::StaticToken),
         Some("CentralUS-35".into()),
     );
@@ -187,7 +187,7 @@ async fn unauthorized_response_invalidates_and_retries_once() {
         .await;
     let client = IaClient::new(
         reqwest::Client::new(),
-        server.uri(),
+        &server.uri(),
         Arc::new(CountingTokens(AtomicU32::new(0))),
         None,
     );

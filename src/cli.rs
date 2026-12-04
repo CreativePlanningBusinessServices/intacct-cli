@@ -543,7 +543,7 @@ pub enum AccountAction {
     },
     /// List configured account aliases (never prints secrets)
     List,
-    /// Change which alias is used when --account/$INTACCT_ACCOUNT is not given
+    /// Change which alias is used when neither --account nor $INTACCT_ACCOUNT is given
     #[command(after_help = "Example: intacct-cli account set-default prod")]
     SetDefault { alias: String },
     /// Remove an account alias and its stored secrets
@@ -610,7 +610,10 @@ pub enum AppAction {
     Remove { name: String },
 }
 
-pub async fn cli_main() -> i32 {
+/// Parses the command line, runs the command, and prints its JSON result to stdout or its JSON
+/// error to stderr. Returns the process exit code: 0 on success, otherwise
+/// [`CliError::exit_code`].
+pub async fn cli_main() -> u8 {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(clap_error) => return handle_clap_error(&clap_error),
@@ -622,7 +625,7 @@ pub async fn cli_main() -> i32 {
         }
         Err(error) => {
             output::print_error(&error);
-            error.exit_code() as i32
+            error.exit_code()
         }
     }
 }
@@ -632,7 +635,7 @@ pub async fn cli_main() -> i32 {
 /// exit 0, matching what every other CLI does); every other parse failure (bad flag, missing
 /// required arg, invalid enum value, etc.) is folded into the same `CliError::Usage` envelope
 /// every other invocation error goes through, so an agent never has to special-case clap's output.
-fn handle_clap_error(clap_error: &clap::Error) -> i32 {
+fn handle_clap_error(clap_error: &clap::Error) -> u8 {
     use clap::error::ErrorKind;
     match clap_error.kind() {
         ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
@@ -642,7 +645,7 @@ fn handle_clap_error(clap_error: &clap::Error) -> i32 {
         _ => {
             let usage_error = CliError::Usage(clap_error.render().to_string().trim().to_string());
             output::print_error(&usage_error);
-            usage_error.exit_code() as i32
+            usage_error.exit_code()
         }
     }
 }
@@ -658,7 +661,7 @@ async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
             query,
             all,
             body,
-        } => dispatch_query(cli, object, query, *all, body).await,
+        } => dispatch_query(cli, object.as_deref(), query, *all, body.as_deref()).await,
         Command::Describe {
             name,
             schema,
@@ -666,7 +669,18 @@ async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
             list,
             r#type,
             filter,
-        } => dispatch_describe(cli, name, *schema, *refresh, *list, *r#type, filter).await,
+        } => {
+            dispatch_describe(
+                cli,
+                name.as_deref(),
+                *schema,
+                *refresh,
+                *list,
+                *r#type,
+                filter.as_deref(),
+            )
+            .await
+        }
         Command::Raw {
             method,
             path,
@@ -708,7 +722,17 @@ async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
             output,
             query,
             body,
-        } => dispatch_export(cli, object, *file_type, output, query, body).await,
+        } => {
+            dispatch_export(
+                cli,
+                object.as_deref(),
+                *file_type,
+                output,
+                query,
+                body.as_deref(),
+            )
+            .await
+        }
         Command::Report { action } => dispatch_report(cli, action).await,
         Command::Skill { action } => match action {
             SkillAction::Install { dir } => skill::install(dir.as_deref()),
@@ -733,11 +757,11 @@ async fn dispatch_view(cli: &Cli, action: &ViewAction) -> Result<serde_json::Val
 /// Structured flags and `--body` are mutually exclusive, mirroring `query`'s rule.
 async fn dispatch_export(
     cli: &Cli,
-    object: &Option<String>,
+    object: Option<&str>,
     file_type: FileTypeArg,
     output: &std::path::Path,
     query: &QueryFlags,
-    body: &Option<String>,
+    body: Option<&str>,
 ) -> Result<serde_json::Value, CliError> {
     let query_body = build_query_or_body(object, query, body)?;
     let context = context_for(cli.account.as_deref(), cli.entity.as_deref())?;
@@ -796,10 +820,10 @@ async fn dispatch_report(cli: &Cli, action: &ReportAction) -> Result<serde_json:
 
 async fn dispatch_query(
     cli: &Cli,
-    object: &Option<String>,
+    object: Option<&str>,
     query: &QueryFlags,
     all: bool,
-    body: &Option<String>,
+    body: Option<&str>,
 ) -> Result<serde_json::Value, CliError> {
     let request_body = build_query_or_body(object, query, body)?;
     let context = context_for(cli.account.as_deref(), cli.entity.as_deref())?;
@@ -809,9 +833,9 @@ async fn dispatch_query(
 /// Shared by `query` and `export`: structured flags and `--body` are mutually exclusive,
 /// either give an object path with the structured flags, or a raw body.
 fn build_query_or_body(
-    object: &Option<String>,
+    object: Option<&str>,
     query: &QueryFlags,
-    body: &Option<String>,
+    body: Option<&str>,
 ) -> Result<serde_json::Value, CliError> {
     let structured_flags_set = object.is_some()
         || query.fields.is_some()
@@ -825,65 +849,64 @@ fn build_query_or_body(
         || query.include_private
         || query.include_hierarchy_fields;
 
-    match body {
-        Some(raw_body) => {
-            if structured_flags_set {
-                return Err(CliError::Usage(
-                    "pass either --body or the structured flags, not both".into(),
-                ));
-            }
-            commands::read_data_arg(raw_body)
+    if let Some(raw_body) = body {
+        if structured_flags_set {
+            return Err(CliError::Usage(
+                "pass either --body or the structured flags, not both".into(),
+            ));
         }
-        None => {
-            let object = object.clone().ok_or_else(|| {
-                CliError::Usage("OBJECT is required unless --body is given".into())
-            })?;
-            query::build_query_body(&query::QueryArgs {
-                object,
-                fields: query.fields.clone(),
-                filters: query.filters.clone(),
-                filter_expression: query.filter_expression.clone(),
-                order_by: query.order_by.clone(),
-                start: query.start,
-                size: query.size,
-                as_of_date: query.as_of_date.clone(),
-                case_sensitive: query.case_sensitive,
-                include_private: query.include_private,
-                include_hierarchy_fields: query.include_hierarchy_fields,
-            })
-        }
+        return commands::read_data_arg(raw_body);
     }
+    let object = object
+        .ok_or_else(|| CliError::Usage("OBJECT is required unless --body is given".into()))?;
+    query::build_query_body(&query::QueryArgs {
+        object: object.to_string(),
+        fields: query.fields.clone(),
+        filters: query.filters.clone(),
+        filter_expression: query.filter_expression.clone(),
+        order_by: query.order_by.clone(),
+        start: query.start,
+        size: query.size,
+        as_of_date: query.as_of_date.clone(),
+        case_sensitive: query.case_sensitive,
+        include_private: query.include_private,
+        include_hierarchy_fields: query.include_hierarchy_fields,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_describe(
     cli: &Cli,
-    name: &Option<String>,
+    name: Option<&str>,
     schema: bool,
     refresh: bool,
     list: bool,
     resource_type: Option<ResourceType>,
-    filter: &Option<String>,
+    filter: Option<&str>,
 ) -> Result<serde_json::Value, CliError> {
-    if !list && name.is_none() {
-        return Err(CliError::Usage("pass a resource name or --list".into()));
+    if list {
+        let context = context_for(cli.account.as_deref(), cli.entity.as_deref())?;
+        let resource_type = resource_type.unwrap_or(ResourceType::Object);
+        return describe::list_resources(
+            &context.client,
+            resource_type.as_str(),
+            filter.map(str::to_string),
+        )
+        .await;
     }
+    let Some(name) = name else {
+        return Err(CliError::Usage("pass a resource name or --list".into()));
+    };
     // clap's `requires = "list"` is always satisfied because the bool flag defaults to false.
-    if !list && (resource_type.is_some() || filter.is_some()) {
+    if resource_type.is_some() || filter.is_some() {
         return Err(CliError::Usage(
             "--type and --filter only apply with --list".into(),
         ));
     }
     let context = context_for(cli.account.as_deref(), cli.entity.as_deref())?;
-    if list {
-        let resource_type = resource_type.unwrap_or(ResourceType::Object);
-        return describe::list_resources(&context.client, resource_type.as_str(), filter.clone())
-            .await;
-    }
-    let name = name.as_deref().expect("checked above");
-    let config = crate::config::Config::load(&crate::config::default_config_path())?;
+    let config = crate::config::Config::load(&crate::config::default_config_path()?)?;
     let cache_ttl = Duration::from_secs(config.cache_ttl_hours.unwrap_or(24).saturating_mul(3600));
-    let cache_dir = crate::config::default_cache_dir()
+    let cache_dir = crate::config::default_cache_dir()?
         .join("metadata")
         .join(&context.alias);
     describe::describe_resource(
@@ -971,7 +994,7 @@ async fn dispatch_job(cli: &Cli, action: &JobAction) -> Result<serde_json::Value
 }
 
 fn dispatch_config(action: &ConfigAction) -> Result<serde_json::Value, CliError> {
-    let config_path = crate::config::default_config_path();
+    let config_path = crate::config::default_config_path()?;
     match action {
         ConfigAction::Get { key } => config_cmd::get(&config_path, key.as_deref()),
         ConfigAction::Set { key, value } => config_cmd::set(&config_path, key, value),
@@ -982,7 +1005,7 @@ async fn dispatch_account(
     cli: &Cli,
     action: &AccountAction,
 ) -> Result<serde_json::Value, CliError> {
-    let config_path = crate::config::default_config_path();
+    let config_path = crate::config::default_config_path()?;
     let store = ResolvingStore::new(KeyringStore);
     match action {
         AccountAction::Add {
@@ -1094,7 +1117,7 @@ fn resolve_credential_source(
 }
 
 fn dispatch_app(action: &AppAction) -> Result<serde_json::Value, CliError> {
-    let config_path = crate::config::default_config_path();
+    let config_path = crate::config::default_config_path()?;
     let store = KeyringStore;
     match action {
         AppAction::Add {

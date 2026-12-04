@@ -21,7 +21,7 @@ async fn describe_fetches_and_caches() {
         .await;
     let cache_dir = tempfile::tempdir().unwrap();
     let client = common::client_for(&server);
-    let cache_ttl = Duration::from_secs(24 * 60 * 60);
+    let cache_ttl = Duration::from_hours(24);
 
     let first = describe::describe_resource(
         &client,
@@ -61,7 +61,7 @@ async fn refresh_bypasses_cache() {
         .await;
     let cache_dir = tempfile::tempdir().unwrap();
     let client = common::client_for(&server);
-    let cache_ttl = Duration::from_secs(24 * 60 * 60);
+    let cache_ttl = Duration::from_hours(24);
 
     describe::describe_resource(
         &client,
@@ -112,9 +112,9 @@ async fn mount_full_model_catalog(server: &MockServer) {
 fn listed_names(result: &serde_json::Value) -> Vec<&str> {
     result["ia::result"]
         .as_array()
-        .unwrap()
-        .iter()
-        .map(|resource| resource["apiObject"].as_str().unwrap())
+        .into_iter()
+        .flatten()
+        .filter_map(|resource| resource["apiObject"].as_str())
         .collect()
 }
 

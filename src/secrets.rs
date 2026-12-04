@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
@@ -46,20 +43,81 @@ pub struct CachedToken {
 impl CachedToken {
     const LEEWAY_SECONDS: u64 = 60;
 
+    #[must_use]
     pub fn is_valid_at(&self, now_epoch: u64) -> bool {
         self.expires_at_epoch > now_epoch + Self::LEEWAY_SECONDS
     }
 }
 
+/// Storage for per-alias credentials, cached tokens and client app secrets.
+///
+/// Implementations should report failures as [`CliError::Auth`], which callers surface with the
+/// auth exit code. A missing entry is never an error: reads return `Ok(None)` and deletes return
+/// `Ok(())`, so callers can treat "nothing stored" as an ordinary state.
 pub trait SecretStore: Send + Sync {
+    /// Returns the stored account credentials for `alias`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or read, or if an
+    /// entry exists for `alias` but cannot be parsed. They should return `Ok(None)` when no entry
+    /// exists.
     fn get(&self, alias: &str) -> Result<Option<AccountSecrets>, CliError>;
+    /// Stores the account credentials for `alias`, replacing any existing ones.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the credentials cannot be persisted, and must not
+    /// report success unless a later `get` would return them.
     fn set(&self, alias: &str, secrets: &AccountSecrets) -> Result<(), CliError>;
+    /// Deletes everything stored for `alias`: its account credentials and cached access token.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or an existing entry
+    /// cannot be removed. They should return `Ok(())` when there is nothing to delete.
     fn delete(&self, alias: &str) -> Result<(), CliError>;
+    /// Returns the cached access token for `alias`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or read, or if an
+    /// entry exists for `alias` but cannot be parsed. They should return `Ok(None)` when no token
+    /// is cached.
     fn get_token(&self, alias: &str) -> Result<Option<CachedToken>, CliError>;
+    /// Caches the access token for `alias`, replacing any existing one.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the token cannot be persisted.
     fn set_token(&self, alias: &str, token: &CachedToken) -> Result<(), CliError>;
+    /// Deletes the cached access token for `alias`, leaving its account credentials in place.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or an existing token
+    /// cannot be removed. They should return `Ok(())` when no token is cached.
     fn delete_token(&self, alias: &str) -> Result<(), CliError>;
+    /// Returns the stored client id and secret for the app `name`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or read, or if an
+    /// entry exists for `name` but cannot be parsed. They should return `Ok(None)` when no entry
+    /// exists.
     fn get_app(&self, name: &str) -> Result<Option<AppSecrets>, CliError>;
+    /// Stores the client id and secret for the app `name`, replacing any existing ones.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the app secrets cannot be persisted.
     fn set_app(&self, name: &str, app: &AppSecrets) -> Result<(), CliError>;
+    /// Deletes the stored secrets for the app `name`.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or an existing entry
+    /// cannot be removed. They should return `Ok(())` when there is nothing to delete.
     fn delete_app(&self, name: &str) -> Result<(), CliError>;
 }
 
@@ -87,11 +145,20 @@ impl KeyringStore {
     }
 
     fn write<T: Serialize>(user: &str, value: &T) -> Result<(), CliError> {
+        let payload = Self::serialize_entry(value)?;
         Self::entry(user)?
-            .set_password(&serde_json::to_string(value).expect("serializable"))
+            .set_password(&payload)
             .map_err(|keyring_error| {
                 CliError::Auth(format!("keychain write failed: {keyring_error}"))
             })
+    }
+
+    fn serialize_entry<T: Serialize>(value: &T) -> Result<String, CliError> {
+        serde_json::to_string(value).map_err(|serialize_error| {
+            CliError::Auth(format!(
+                "cannot serialize keychain entry: {serialize_error}"
+            ))
+        })
     }
 
     fn remove(user: &str) -> Result<(), CliError> {
@@ -145,6 +212,7 @@ pub struct ResolvingStore<Inner: SecretStore> {
 }
 
 impl<Inner: SecretStore> ResolvingStore<Inner> {
+    #[must_use]
     pub fn new(inner: Inner) -> Self {
         ResolvingStore { inner }
     }
@@ -225,67 +293,89 @@ impl<Inner: SecretStore> SecretStore for ResolvingStore<Inner> {
     }
 }
 
-#[derive(Default)]
-pub struct MemoryStore {
-    entries: Mutex<HashMap<String, String>>,
+/// Test-only [`SecretStore`] implementation, shared by the unit tests across modules through the
+/// `pub(crate)` re-export below.
+#[cfg(test)]
+mod memory {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, MutexGuard};
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{AccountSecrets, AppSecrets, CachedToken, CliError, KeyringStore, SecretStore};
+
+    /// In-memory [`SecretStore`] for tests. Nothing is persisted. An operation fails only if an
+    /// entry cannot be (de)serialized.
+    #[derive(Default)]
+    pub struct MemoryStore {
+        entries: Mutex<HashMap<String, String>>,
+    }
+
+    impl MemoryStore {
+        // A poisoned lock means another thread panicked mid-operation, so panicking here too is
+        // deliberate: it surfaces that failure instead of running on possibly inconsistent state.
+        fn entries(&self) -> MutexGuard<'_, HashMap<String, String>> {
+            self.entries
+                .lock()
+                .expect("in-memory secret store lock is poisoned")
+        }
+
+        fn read<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>, CliError> {
+            self.entries()
+                .get(key)
+                .map(|raw| {
+                    serde_json::from_str(raw).map_err(|parse_error| {
+                        CliError::Auth(format!("corrupt in-memory entry '{key}': {parse_error}"))
+                    })
+                })
+                .transpose()
+        }
+
+        fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), CliError> {
+            let payload = KeyringStore::serialize_entry(value)?;
+            self.entries().insert(key.into(), payload);
+            Ok(())
+        }
+    }
+
+    impl SecretStore for MemoryStore {
+        fn get(&self, alias: &str) -> Result<Option<AccountSecrets>, CliError> {
+            self.read(alias)
+        }
+        fn set(&self, alias: &str, secrets: &AccountSecrets) -> Result<(), CliError> {
+            self.write(alias, secrets)
+        }
+        fn delete(&self, alias: &str) -> Result<(), CliError> {
+            let mut entries = self.entries();
+            entries.remove(alias);
+            entries.remove(&format!("{alias}#token"));
+            Ok(())
+        }
+        fn get_token(&self, alias: &str) -> Result<Option<CachedToken>, CliError> {
+            self.read(&format!("{alias}#token"))
+        }
+        fn set_token(&self, alias: &str, token: &CachedToken) -> Result<(), CliError> {
+            self.write(&format!("{alias}#token"), token)
+        }
+        fn delete_token(&self, alias: &str) -> Result<(), CliError> {
+            self.entries().remove(&format!("{alias}#token"));
+            Ok(())
+        }
+        fn get_app(&self, name: &str) -> Result<Option<AppSecrets>, CliError> {
+            self.read(&format!("app#{name}"))
+        }
+        fn set_app(&self, name: &str, app: &AppSecrets) -> Result<(), CliError> {
+            self.write(&format!("app#{name}"), app)
+        }
+        fn delete_app(&self, name: &str) -> Result<(), CliError> {
+            self.entries().remove(&format!("app#{name}"));
+            Ok(())
+        }
+    }
 }
 
-impl MemoryStore {
-    fn read<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>, CliError> {
-        Ok(self
-            .entries
-            .lock()
-            .unwrap()
-            .get(key)
-            .map(|raw| serde_json::from_str(raw).expect("valid stored json")))
-    }
-
-    fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), CliError> {
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(key.into(), serde_json::to_string(value).unwrap());
-        Ok(())
-    }
-}
-
-impl SecretStore for MemoryStore {
-    fn get(&self, alias: &str) -> Result<Option<AccountSecrets>, CliError> {
-        self.read(alias)
-    }
-    fn set(&self, alias: &str, secrets: &AccountSecrets) -> Result<(), CliError> {
-        self.write(alias, secrets)
-    }
-    fn delete(&self, alias: &str) -> Result<(), CliError> {
-        let mut entries = self.entries.lock().unwrap();
-        entries.remove(alias);
-        entries.remove(&format!("{alias}#token"));
-        Ok(())
-    }
-    fn get_token(&self, alias: &str) -> Result<Option<CachedToken>, CliError> {
-        self.read(&format!("{alias}#token"))
-    }
-    fn set_token(&self, alias: &str, token: &CachedToken) -> Result<(), CliError> {
-        self.write(&format!("{alias}#token"), token)
-    }
-    fn delete_token(&self, alias: &str) -> Result<(), CliError> {
-        self.entries
-            .lock()
-            .unwrap()
-            .remove(&format!("{alias}#token"));
-        Ok(())
-    }
-    fn get_app(&self, name: &str) -> Result<Option<AppSecrets>, CliError> {
-        self.read(&format!("app#{name}"))
-    }
-    fn set_app(&self, name: &str, app: &AppSecrets) -> Result<(), CliError> {
-        self.write(&format!("app#{name}"), app)
-    }
-    fn delete_app(&self, name: &str) -> Result<(), CliError> {
-        self.entries.lock().unwrap().remove(&format!("app#{name}"));
-        Ok(())
-    }
-}
+#[cfg(test)]
+pub(crate) use memory::MemoryStore;
 
 #[cfg(test)]
 mod tests {
@@ -302,7 +392,7 @@ mod tests {
         store.set("prod", &secrets).unwrap();
         match store.get("prod").unwrap().expect("stored") {
             AccountSecrets::ClientCredentials { username, .. } => {
-                assert_eq!(username, "svc_api@creativeplanning")
+                assert_eq!(username, "svc_api@creativeplanning");
             }
             other => panic!("wrong variant: {other:?}"),
         }
@@ -460,7 +550,7 @@ mod tests {
             .unwrap();
         match store.get("acme").unwrap().expect("stored") {
             AccountSecrets::AuthCode { client_secret, .. } => {
-                assert_eq!(client_secret, "rotated-secret")
+                assert_eq!(client_secret, "rotated-secret");
             }
             other => panic!("wrong variant: {other:?}"),
         }
