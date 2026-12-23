@@ -12,7 +12,7 @@ use crate::config::AuthFlow;
 use crate::context::context_for;
 use crate::error::CliError;
 use crate::output;
-use crate::secrets::{KeyringStore, ResolvingStore};
+use crate::secrets::{ResolvingStore, open_store};
 
 #[derive(Parser)]
 #[command(
@@ -514,7 +514,7 @@ pub enum ConfigAction {
 pub enum AccountAction {
     /// Add or overwrite an account alias; the first account added becomes the default
     #[command(
-        after_help = "Examples:\n  intacct-cli account add prod --company-id creativeplanning --flow client-credentials --client-id CID --user-id svc_api\n  intacct-cli account add sandbox --company-id creativeplanning --flow client-credentials --client-id CID --user-id svc_api --entity-id CentralUS-35\n  intacct-cli account add prod --company-id creativeplanning --flow auth-code --client-id CID\n\nThe client secret is never a flag: set INTACCT_CLI_CLIENT_SECRET, or run interactively to be prompted for it."
+        after_help = "Examples:\n  intacct-cli account add prod --company-id creativeplanning --flow client-credentials --client-id CID --user-id svc_api\n  intacct-cli account add sandbox --company-id creativeplanning --flow client-credentials --client-id CID --user-id svc_api --entity-id CentralUS-35\n  intacct-cli account add prod --company-id creativeplanning --flow auth-code --client-id CID\n\nThe client secret is never a flag: set INTACCT_CLI_CLIENT_SECRET, pipe it with --client-secret-stdin, or run interactively to be prompted for it."
     )]
     Add {
         alias: String,
@@ -525,6 +525,9 @@ pub enum AccountAction {
         /// Explicit client id; omit to use a registered app (see `intacct-cli app add`)
         #[arg(long = "client-id")]
         client_id: Option<String>,
+        /// Read the client secret from a line of piped input instead of the env var or prompt
+        #[arg(long = "client-secret-stdin", requires = "client_id")]
+        client_secret_stdin: bool,
         /// Registered app to take the client id/secret from (defaults to the default app)
         #[arg(long, conflicts_with = "client_id")]
         app: Option<String>,
@@ -589,6 +592,9 @@ pub enum AppAction {
         /// Client secret (visible in shell history — prefer the env var or prompt when scripting)
         #[arg(long = "client-secret")]
         client_secret: Option<String>,
+        /// Read the client secret from a line of piped input instead of the env var or prompt
+        #[arg(long = "client-secret-stdin", conflicts_with = "client_secret")]
+        client_secret_stdin: bool,
     },
     /// List registered apps (never prints secrets)
     List,
@@ -603,6 +609,9 @@ pub enum AppAction {
         /// New client secret (visible in shell history — prefer the env var or prompt)
         #[arg(long = "client-secret")]
         client_secret: Option<String>,
+        /// Read the client secret from a line of piped input instead of the env var or prompt
+        #[arg(long = "client-secret-stdin", conflicts_with = "client_secret")]
+        client_secret_stdin: bool,
     },
     /// Change which app is used when `account add` gets no --app/--client-id
     SetDefault { name: String },
@@ -1006,7 +1015,9 @@ async fn dispatch_account(
     action: &AccountAction,
 ) -> Result<serde_json::Value, CliError> {
     let config_path = crate::config::default_config_path()?;
-    let store = ResolvingStore::new(KeyringStore);
+    // Opened per command so that listing accounts needs no store, and before any login or prompt
+    // so that nothing is obtained that cannot be saved.
+    let open_resolving_store = || open_store().map(ResolvingStore::new);
     match action {
         AccountAction::Add {
             alias,
@@ -1015,14 +1026,17 @@ async fn dispatch_account(
             client_id,
             app,
             user_id,
+            client_secret_stdin,
             entity_id,
             port,
             paste,
         } => {
+            let store = open_resolving_store()?;
             let credentials = resolve_credential_source(
                 &config_path,
                 &store,
                 client_id.as_deref(),
+                *client_secret_stdin,
                 app.as_deref(),
             )?;
             let http = reqwest::Client::new();
@@ -1045,10 +1059,19 @@ async fn dispatch_account(
         }
         AccountAction::List => account::list(&config_path),
         AccountAction::SetDefault { alias } => account::set_default(&config_path, alias),
-        AccountAction::Remove { alias } => account::remove(&config_path, &store, alias),
+        AccountAction::Remove { alias } => {
+            account::remove(&config_path, &open_resolving_store()?, alias)
+        }
         AccountAction::Revoke { alias, yes } => {
             let http = reqwest::Client::new();
-            account::revoke(&config_path, Arc::new(store), alias, &http, *yes).await
+            account::revoke(
+                &config_path,
+                Arc::new(open_resolving_store()?),
+                alias,
+                &http,
+                *yes,
+            )
+            .await
         }
         AccountAction::Test {
             reauth,
@@ -1057,6 +1080,7 @@ async fn dispatch_account(
         } => {
             let context = context_for(cli.account.as_deref(), cli.entity.as_deref())?;
             if *reauth {
+                let store = open_resolving_store()?;
                 let http = reqwest::Client::new();
                 account::test_with_reauth(&config_path, &store, &http, &context, *port, *paste)
                     .await
@@ -1068,11 +1092,14 @@ async fn dispatch_account(
 }
 
 /// Resolution order: explicit flag (only the `app` commands offer one — it leaks into
-/// shell history, so account add stays flagless), then the env var (for CI and
-/// non-interactive use), then a hidden interactive prompt.
-fn resolve_client_secret(flag: Option<&str>) -> Result<String, CliError> {
+/// shell history, so account add stays flagless), then stdin when asked for, then the env var
+/// (for CI and non-interactive use), then a hidden interactive prompt.
+fn resolve_client_secret(flag: Option<&str>, from_stdin: bool) -> Result<String, CliError> {
     if let Some(secret) = flag {
         return Ok(secret.to_string());
+    }
+    if from_stdin {
+        return read_piped_secret("client secret");
     }
     if let Ok(secret) = std::env::var("INTACCT_CLI_CLIENT_SECRET") {
         return Ok(secret);
@@ -1083,8 +1110,26 @@ fn resolve_client_secret(flag: Option<&str>) -> Result<String, CliError> {
         });
     }
     Err(CliError::Usage(
-        "set INTACCT_CLI_CLIENT_SECRET or run interactively to be prompted".into(),
+        "set INTACCT_CLI_CLIENT_SECRET, pipe the secret with --client-secret-stdin, or run \
+         interactively to be prompted"
+            .into(),
     ))
+}
+
+/// Reads one secret from a line of piped input, e.g. straight from a secret manager. An empty line
+/// is an error, so a failed upstream command cannot store a blank secret.
+fn read_piped_secret(label: &str) -> Result<String, CliError> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|read_error| {
+            CliError::Usage(format!("cannot read {label} from stdin: {read_error}"))
+        })?;
+    let secret = line.trim();
+    if secret.is_empty() {
+        return Err(CliError::Usage(format!("no {label} on stdin")));
+    }
+    Ok(secret.to_string())
 }
 
 /// With `--client-id`, the account gets its own copy of the credentials (secret via env or
@@ -1094,12 +1139,13 @@ fn resolve_credential_source(
     config_path: &std::path::Path,
     store: &dyn crate::secrets::SecretStore,
     client_id: Option<&str>,
+    client_secret_stdin: bool,
     app_flag: Option<&str>,
 ) -> Result<account::CredentialSource, CliError> {
     if let Some(client_id) = client_id {
         return Ok(account::CredentialSource::Inline {
             client_id: client_id.to_string(),
-            client_secret: resolve_client_secret(None)?,
+            client_secret: resolve_client_secret(None, client_secret_stdin)?,
         });
     }
     let config = crate::config::Config::load(config_path)?;
@@ -1118,27 +1164,36 @@ fn resolve_credential_source(
 
 fn dispatch_app(action: &AppAction) -> Result<serde_json::Value, CliError> {
     let config_path = crate::config::default_config_path()?;
-    let store = KeyringStore;
     match action {
         AppAction::Add {
             name,
             client_id,
             client_secret,
+            client_secret_stdin,
         } => {
-            let secret = resolve_client_secret(client_secret.as_deref())?;
-            app::add(&config_path, &store, name, client_id, &secret)
+            let store = open_store()?;
+            let secret = resolve_client_secret(client_secret.as_deref(), *client_secret_stdin)?;
+            app::add(&config_path, store.as_ref(), name, client_id, &secret)
         }
         AppAction::List => app::list(&config_path),
         AppAction::Update {
             name,
             client_id,
             client_secret,
+            client_secret_stdin,
         } => {
-            let secret = resolve_client_secret(client_secret.as_deref())?;
-            app::update(&config_path, &store, name, client_id.as_deref(), &secret)
+            let store = open_store()?;
+            let secret = resolve_client_secret(client_secret.as_deref(), *client_secret_stdin)?;
+            app::update(
+                &config_path,
+                store.as_ref(),
+                name,
+                client_id.as_deref(),
+                &secret,
+            )
         }
         AppAction::SetDefault { name } => app::set_default(&config_path, name),
-        AppAction::Remove { name } => app::remove(&config_path, &store, name),
+        AppAction::Remove { name } => app::remove(&config_path, open_store()?.as_ref(), name),
     }
 }
 
@@ -1204,6 +1259,7 @@ mod tests {
                     flow,
                     client_id,
                     app,
+                    client_secret_stdin: _,
                     user_id,
                     entity_id,
                     port,
@@ -1323,6 +1379,7 @@ mod tests {
                 AppAction::Add {
                     name,
                     client_id,
+                    client_secret_stdin: _,
                     client_secret,
                 },
         } = cli.command

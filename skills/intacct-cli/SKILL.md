@@ -42,6 +42,10 @@ intacct-cli account test        # verifies credentials end-to-end
 `app add`/`app update` also take `--client-secret <secret>` (one-step, but lands in
 shell history) or `$INTACCT_CLI_CLIENT_SECRET`. After rotating the secret in the
 Sage console, `intacct-cli app update myapp` fixes every referencing account.
+On Linux (containers, cloud sessions) credentials are only kept when
+`INTACCT_CLI_SECRET_STORE=file` is set; without it, `auth` errors name the variable. It stores
+them unencrypted, so ask the user before setting it yourself. `--client-secret-stdin` reads the
+secret from a pipe.
 `account add --client-id <id>` still works for one-off inline credentials.
 `--flow auth-code` opens a browser login instead of needing a Web Services user.
 

@@ -30,3 +30,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+
+  # Builds the same static binaries as release.yml, so a Linux break shows up before a tag does.
+  linux-binary:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    name: linux binary (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: scripts/linux-smoke-test.sh target/${{ matrix.target }}/release/intacct-cli
+      - run: scripts/linux-proxy-test.sh target/${{ matrix.target }}/release/intacct-cli
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

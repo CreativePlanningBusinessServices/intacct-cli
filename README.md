@@ -12,8 +12,8 @@ without scraping human-readable text. Modeled on
 
 **Release zip:** download the archive for your platform from the
 [latest release](../../releases/latest), unzip, and put `intacct-cli` on your
-`PATH`. Prebuilt for `aarch64-apple-darwin`, `x86_64-apple-darwin`, and
-`x86_64-pc-windows-msvc`.
+`PATH`. Prebuilt for `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl`.
 
 **From source:**
 
@@ -21,9 +21,37 @@ without scraping human-readable text. Modeled on
 cargo install --path .
 ```
 
-Linux builds have no OS-keyring backend wired up (keyring falls back to an
-in-memory mock, so stored credentials do not persist) — macOS and Windows are
-the supported platforms; Linux is CI-only.
+### Linux, containers and cloud sessions
+
+The Linux binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) are static, so they
+run on any distribution, including Alpine and minimal images.
+
+```bash
+# or, without `gh`, the zip from https://github.com/CreativePlanningBusinessServices/intacct-cli/releases
+gh release download -R CreativePlanningBusinessServices/intacct-cli --pattern "*$(uname -m)-unknown-linux-musl*"
+unzip -o intacct-cli-*.zip && install -m 0755 intacct-cli "$HOME/.local/bin/"
+
+export INTACCT_CLI_SECRET_STORE=file
+az keyvault secret show --vault-name <vault> --name <secret> --query value -o tsv |
+  intacct-cli app add myapp --client-id <CLIENT_ID> --client-secret-stdin
+intacct-cli account add prod --company-id <COMPANY_ID> --flow client-credentials --user-id <USER_ID>
+```
+
+- **Credentials:** Linux has no credential store that works without a desktop login, so commands
+  that need one fail until `INTACCT_CLI_SECRET_STORE=file` is set. That keeps credentials in
+  `~/.config/intacct-cli/secrets/`, one file each, readable only by you and **not encrypted**.
+  Anything running as the same user can read them, so use a low-privilege credential made for
+  this purpose. To keep them off the disk, mount a tmpfs at `~/.config/intacct-cli`.
+- **Use `--flow client-credentials`** for unattended work. Set `INTACCT_CLI_CLIENT_SECRET` or
+  pipe the secret with `--client-secret-stdin`.
+- **Browser logins** (`--flow auth-code`) need a person: add `--paste` and open the printed URL
+  on any machine. The refresh token can be replaced on use, so do not copy an account between
+  machines.
+- **Setup scripts:** some cloud environments run the setup script before environment variables
+  are set, and save its files for later sessions. Install the binary there, and add accounts in a
+  step that runs in each session, such as a Claude Code SessionStart hook.
+- **Network:** `HTTPS_PROXY` is honored, and the system CA store is trusted as well as the
+  built-in roots, so a proxy that inspects HTTPS works. Allow `api.intacct.com`.
 
 ## Bootstrap (once per machine)
 
@@ -122,7 +150,7 @@ INTACCT_LIVE_ALIAS=<alias> cargo test --test live_smoke -- --ignored --nocapture
 ### Release procedure
 
 Tag and push to trigger the release workflow, which builds, zips, and publishes
-binaries for macOS (arm64/x86_64) and Windows (x86_64):
+binaries for macOS (arm64/x86_64), Windows (x86_64) and Linux (arm64/x86_64):
 
 ```bash
 git tag vX.Y.Z && git push --tags

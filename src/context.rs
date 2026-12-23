@@ -7,7 +7,7 @@ use crate::auth::client_credentials::{ClientCredentialsConfig, ClientCredentials
 use crate::client::IaClient;
 use crate::config::{AccountEntry, AuthFlow, Config};
 use crate::error::CliError;
-use crate::secrets::{AccountSecrets, KeyringStore, ResolvingStore, SecretStore};
+use crate::secrets::{AccountSecrets, ResolvingStore, SecretStore, open_store};
 
 pub struct AccountContext {
     pub alias: String,
@@ -33,7 +33,7 @@ pub fn context_for(
     let env_alias = std::env::var("INTACCT_ACCOUNT").ok();
     let alias = config.resolve_alias(alias_flag, env_alias.as_deref())?;
     let entry = &config.accounts[&alias];
-    let store: Arc<dyn SecretStore> = Arc::new(ResolvingStore::new(KeyringStore));
+    let store: Arc<dyn SecretStore> = Arc::new(ResolvingStore::new(open_store()?));
     let provider = provider_for(&alias, entry, store)?;
     let entity = entity_flag
         .map(str::to_string)

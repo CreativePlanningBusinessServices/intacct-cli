@@ -103,7 +103,7 @@ async fn add_with_app_source_stores_a_reference_not_copied_credentials() {
 async fn re_add_with_inline_credentials_replaces_an_app_reference() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.toml");
-    let store = ResolvingStore::new(MemoryStore::default());
+    let store = ResolvingStore::new(Box::new(MemoryStore::default()));
     store
         .set_app(
             "main",
