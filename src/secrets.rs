@@ -1,6 +1,15 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
+use crate::config::default_config_path;
 use crate::error::CliError;
+
+mod file;
+
+pub use file::FileStore;
+
+const STORE_ENV: &str = "INTACCT_CLI_SECRET_STORE";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -121,12 +130,54 @@ pub trait SecretStore: Send + Sync {
     fn delete_app(&self, name: &str) -> Result<(), CliError>;
 }
 
+/// Opens the store selected by `INTACCT_CLI_SECRET_STORE`: the OS credential store by default, or
+/// unencrypted owner-only files next to the config file when it is `file`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the variable holds anything else or the config directory cannot
+/// be determined, and [`CliError::Auth`] if the OS credential store is selected on a platform
+/// that has none.
+pub fn open_store() -> Result<Box<dyn SecretStore>, CliError> {
+    let choice = std::env::var(STORE_ENV).ok();
+    store_for(choice.as_deref(), &default_config_path()?)
+}
+
+fn store_for(choice: Option<&str>, config_path: &Path) -> Result<Box<dyn SecretStore>, CliError> {
+    match choice.map(str::trim) {
+        None | Some("" | "keyring") => {
+            KeyringStore::check_available()?;
+            Ok(Box::new(KeyringStore))
+        }
+        Some("file") => Ok(Box::new(FileStore::new(
+            config_path.with_file_name("secrets"),
+        ))),
+        Some(other) => Err(CliError::Usage(format!(
+            "unknown {STORE_ENV} value '{other}'; use 'keyring' or 'file'"
+        ))),
+    }
+}
+
 pub struct KeyringStore;
 
 const KEYRING_SERVICE: &str = "intacct-cli";
 
 impl KeyringStore {
+    /// Off macOS and Windows the keyring crate falls back to an in-memory mock, which would
+    /// silently lose every credential when the process exits.
+    fn check_available() -> Result<(), CliError> {
+        if cfg!(any(target_os = "macos", windows)) {
+            Ok(())
+        } else {
+            Err(CliError::Auth(format!(
+                "no OS credential store on this platform; set {STORE_ENV}=file to keep \
+                 credentials in unencrypted files that only you can read"
+            )))
+        }
+    }
+
     fn entry(user: &str) -> Result<keyring::Entry, CliError> {
+        Self::check_available()?;
         keyring::Entry::new(KEYRING_SERVICE, user).map_err(|keyring_error| {
             CliError::Auth(format!("keychain unavailable: {keyring_error}"))
         })
@@ -207,13 +258,13 @@ impl SecretStore for KeyringStore {
 /// id/secret from the app's entry, and `set` preserves the reference when a provider
 /// writes back a materialized value (the auth-code provider persists rotated refresh
 /// tokens as inline `AuthCode` — only the refresh token must survive that write).
-pub struct ResolvingStore<Inner: SecretStore> {
-    inner: Inner,
+pub struct ResolvingStore {
+    inner: Box<dyn SecretStore>,
 }
 
-impl<Inner: SecretStore> ResolvingStore<Inner> {
+impl ResolvingStore {
     #[must_use]
-    pub fn new(inner: Inner) -> Self {
+    pub fn new(inner: Box<dyn SecretStore>) -> Self {
         ResolvingStore { inner }
     }
 
@@ -226,7 +277,7 @@ impl<Inner: SecretStore> ResolvingStore<Inner> {
     }
 }
 
-impl<Inner: SecretStore> SecretStore for ResolvingStore<Inner> {
+impl SecretStore for ResolvingStore {
     fn get(&self, alias: &str) -> Result<Option<AccountSecrets>, CliError> {
         match self.inner.get(alias)? {
             Some(AccountSecrets::ClientCredentialsApp { app, username }) => {
@@ -445,8 +496,8 @@ mod tests {
         assert!(raw.contains(r#""kind":"auth-code-app""#), "got: {raw}");
     }
 
-    fn store_with_app() -> ResolvingStore<MemoryStore> {
-        let store = ResolvingStore::new(MemoryStore::default());
+    fn store_with_app() -> ResolvingStore {
+        let store = ResolvingStore::new(Box::new(MemoryStore::default()));
         store
             .set_app(
                 "main",
@@ -558,7 +609,7 @@ mod tests {
 
     #[test]
     fn resolving_store_errors_clearly_when_app_secret_is_missing() {
-        let store = ResolvingStore::new(MemoryStore::default());
+        let store = ResolvingStore::new(Box::new(MemoryStore::default()));
         store
             .set(
                 "orphan",
@@ -573,5 +624,42 @@ mod tests {
             error.to_string().contains("ghost"),
             "error should name the missing app: {error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod store_selection_tests {
+    use super::*;
+
+    #[test]
+    fn file_keeps_entries_next_to_the_config_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = store_for(Some("file"), &directory.path().join("config.toml")).unwrap();
+        assert!(store.get("prod").unwrap().is_none());
+        store
+            .set(
+                "prod",
+                &AccountSecrets::AuthCodeApp {
+                    app: "app".into(),
+                    refresh_token: None,
+                },
+            )
+            .unwrap();
+        assert!(directory.path().join("secrets/prod.json").is_file());
+    }
+
+    #[test]
+    fn an_unknown_store_is_a_usage_error() {
+        let chosen = store_for(Some("vault"), Path::new("config.toml"));
+        assert!(matches!(chosen, Err(CliError::Usage(_))));
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn the_default_is_refused_where_credentials_would_be_lost() {
+        let Err(CliError::Auth(message)) = store_for(None, Path::new("config.toml")) else {
+            panic!("expected an auth error");
+        };
+        assert!(message.contains("INTACCT_CLI_SECRET_STORE=file"));
     }
 }
